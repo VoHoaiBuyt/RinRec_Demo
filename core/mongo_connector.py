@@ -32,9 +32,9 @@ for env_path in [
             pass
 
 # Cấu hình kết nối MongoDB Atlas
-MONGO_USER = os.getenv("MONGO_USER", "rinrec_ad")
-MONGO_PASS = os.getenv("MONGO_PASS", "Hoaibuyt05@")
-MONGO_HOST = os.getenv("MONGO_HOST", "cluster0.t52ffqx.mongodb.net")
+MONGO_USER = os.getenv("MONGO_USER", "")
+MONGO_PASS = os.getenv("MONGO_PASS", "")
+MONGO_HOST = os.getenv("MONGO_HOST", "")
 DB_NAME = os.getenv("MONGO_DB_NAME", "RinRec_DB")
 
 # URL Encode mật khẩu để xử lý ký tự đặc biệt như '@'
@@ -48,6 +48,8 @@ def get_mongo_client():
     """Khởi tạo hoặc tái sử dụng MongoClient singleton"""
     global _client
     if _client is None:
+        if not os.getenv("MONGO_URI") and not (MONGO_USER and MONGO_PASS and MONGO_HOST):
+            raise ValueError("MongoDB connection is not configured.")
         _client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000)
     return _client
 

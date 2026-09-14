@@ -2,6 +2,8 @@
 
 > **Dự án RinRec**: Nền tảng gợi ý sản phẩm tài chính và dịch vụ ngân hàng cá nhân hóa dựa trên học sâu đồ thị (**UltraGCN - Ultra Simplification Graph Convolutional Networks**) kết hợp động cơ luật chuyên gia (**Hybrid Rule-based Re-ranking**) và hệ thống kịch bản tư vấn thời gian thực cho Giao dịch viên (GDV).
 
+> **Quản lý tài khoản:** Đã bổ sung đăng ký, Settings, avatar, quên mật khẩu và Admin CRUD. Xem [hướng dẫn cấu hình, migration và kiểm thử](docs/account_management.md). Tài khoản mới có quyền USER; GDV/MANAGER/ADMIN giữ quyền nghiệp vụ. Admin chỉ được tạo bằng lệnh bootstrap rõ ràng, không tự tạo khi đăng nhập.
+
 ---
 
 ## 👥 Ban Dự Án & Cố Vấn Chuyên Môn
@@ -132,7 +134,7 @@ RinRec_Demo/
 
 * **Ngôn ngữ & Thư viện lõi**: Python 3.10+, PyTorch, Pandas, NumPy, Scikit-learn
 * **Cơ sở dữ liệu đám mây**: MongoDB Atlas (PyMongo, Dnspython)
-* **Xác thực & Phân quyền**: MongoDB Atlas Users Collection, PBKDF2-HMAC-SHA256 Encryption (.env Configuration)
+* **Xác thực & Phân quyền**: MongoDB transactions, bcrypt (tương thích hash PBKDF2 cũ), phiên phía server; SQLite riêng cho demo offline.
 * **Trực quan hóa**: Matplotlib, Seaborn
 * **Giao diện người dùng & Demo**: Streamlit, HTML5/CSS3 Glassmorphism UI
 * **Kiến trúc mô hình**: Graph Neural Networks (Financial-UltraGCN, LightGCN), NCF, Deep MLP, MF
@@ -155,13 +157,13 @@ Truy cập trình duyệt tại: **http://localhost:8501**
 
 ### 2. Cấu Hình Tài Khoản Đăng Nhập (RBAC Login Credentials)
 
-Hệ thống tích hợp màn hình đăng nhập phân quyền RBAC kết nối MongoDB Atlas. Tài khoản người dùng mặc định duy nhất là **Admin** và được quản lý an toàn thông qua biến môi trường trong file **.env**:
+Hệ thống tích hợp màn hình đăng nhập phân quyền RBAC kết nối MongoDB Atlas. Admin đầu tiên được tạo bằng `python scripts/migrate_users.py --bootstrap`, dùng cấu hình trong **.env**:
 
 * **Quản Trị Viên (Admin)**: ADMIN_USERNAME, ADMIN_PASSWORD (Toàn quyền hệ thống, cấp tài khoản và phân quyền cho nhân viên)
 
 Các tài khoản Giao dịch viên (GDV) hoặc Giám đốc chi nhánh (Manager) sẽ được tạo trực tiếp bởi Admin thông qua giao diện **Quản lý người dùng & Phân quyền** (Tab 4).
 
-Chỉnh sửa trực tiếp file .env tại thư mục gốc để thay đổi thông tin đăng nhập Admin ban đầu.
+Cấu hình `.env` chỉ dùng khi bootstrap; đổi mật khẩu tài khoản đã tồn tại bằng Settings hoặc chức năng quản trị. Với dữ liệu cũ, đọc hướng dẫn migration trước khi triển khai.
 
 ### 3. Huấn luyện lại mô hình và tái tạo file kết quả
 `ash

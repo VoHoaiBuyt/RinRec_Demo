@@ -1,344 +1,387 @@
-# -*- coding: utf-8 -*-
-"""
-core/auth.py
-Module Quản lý Xác thực & Phân quyền (Authentication & Role-Based Access Control - RBAC)
-Lưu trữ thông tin người dùng trong MongoDB Atlas (Collection: 'users')
-kèm cơ chế tự động Fallback file JSON nếu CSDL Cloud tạm thời mất kết nối.
-"""
-
-import os
-import sys
-import json
-import tempfile
+"""Account services with opaque stored sessions and atomic authorization checks."""
 import hashlib
-import binascii
-from datetime import datetime
-from typing import Optional, List, Dict, Any
+import hmac
+import logging
+import re
+import secrets
+import time
+from datetime import datetime, timezone
+from functools import wraps
+from uuid import uuid4
+import bcrypt
+from core.user_repository import get_store
+from core.permissions import (ROLE_USER, ROLE_ADMIN, ROLE_MANAGER, ROLE_TELLER,
+                              ROLE_LABELS, ROLE_BADGE_CLASSES, require_admin, protect_last_admin)
 
-# Đảm bảo root directory luôn có trong sys.path
-_root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if _root_dir not in sys.path:
-    sys.path.insert(0, _root_dir)
-
-from core.mongo_connector import get_database
-
-# Hằng số Vai trò (Roles) trong Ngân hàng
-ROLE_TELLER = "GDV"          # Giao dịch viên tại quầy
-ROLE_MANAGER = "MANAGER"      # Giám đốc / Trưởng phòng Chi nhánh
-ROLE_ADMIN = "ADMIN"          # Quản trị viên hệ thống IT
-
-ROLE_LABELS = {
-    ROLE_TELLER: "🏢 Giao Dịch Viên",
-    ROLE_MANAGER: "📊 Giám Đốc Chi Nhánh",
-    ROLE_ADMIN: "🛡️ Quản Trị Viên Hệ Thống"
-}
-
-ROLE_BADGE_CLASSES = {
-    ROLE_TELLER: "badge-mass",
-    ROLE_MANAGER: "badge-prime",
-    ROLE_ADMIN: "badge-diamond"
-}
-
-FALLBACK_USERS_FILE = os.path.join(os.path.dirname(__file__), "users_fallback.json")
+log = logging.getLogger(__name__)
+SESSION_SECONDS = 8 * 3600
+RESET_SECONDS = 15 * 60
 
 
-def hash_password(password: str, salt: bytes = None) -> str:
-    """
-    Mã hóa mật khẩu sử dụng PBKDF2-HMAC-SHA256 chuẩn an toàn.
-    Trả về dạng string: pbkdf2_sha256$salt_hex$hash_hex
-    """
-    if salt is None:
-        salt = os.urandom(16)
-    hash_bytes = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 100000)
-    salt_hex = binascii.hexlify(salt).decode('utf-8')
-    hash_hex = binascii.hexlify(hash_bytes).decode('utf-8')
-    return f"pbkdf2_sha256${salt_hex}${hash_hex}"
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
 
 
-def verify_password(password: str, stored_password_hash: str) -> bool:
-    """
-    Kiểm tra mật khẩu khớp với chuỗi hash đã lưu hay không.
-    """
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def result_api(fn):
+    @wraps(fn)
+    def call(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ValueError as exc:
+            return {'success': False, 'message': str(exc)}
+        except Exception:
+            log.warning('Account operation failed: %s', fn.__name__)
+            return {'success': False, 'message': 'Không thể xử lý tài khoản lúc này. Vui lòng thử lại hoặc liên hệ quản trị viên.'}
+    return call
+
+
+def password_policy(password):
+    if not isinstance(password, str) or len(password) < 8 or len(password.encode()) > 72:
+        raise ValueError('Mật khẩu cần ít nhất 8 ký tự và tối đa 72 byte UTF-8.')
+
+
+def hash_password(password):
+    password_policy(password)
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=12)).decode()
+
+
+def verify_password(password, stored_password_hash):
     try:
-        if not stored_password_hash or not stored_password_hash.startswith("pbkdf2_sha256$"):
-            return False
-        parts = stored_password_hash.split("$")
-        if len(parts) != 3:
-            return False
-        salt = binascii.unhexlify(parts[1])
-        expected_hash = hash_password(password, salt)
-        return stored_password_hash == expected_hash
-    except Exception as e:
-        print(f"⚠️ Lỗi xác thực mật khẩu: {e}")
+        if stored_password_hash.startswith('pbkdf2_sha256$'):
+            _, salt, expected = stored_password_hash.split('$')
+            actual = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), 100000).hex()
+            return hmac.compare_digest(actual, expected)
+        return bcrypt.checkpw(password.encode(), stored_password_hash.encode())
+    except (ValueError, TypeError, AttributeError):
         return False
 
 
-def get_default_users() -> List[Dict[str, Any]]:
-    """
-    Danh sách tài khoản nhân viên mặc định ban đầu (chỉ bao gồm Admin, nạp từ .env)
-    """
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    
-    admin_user = os.getenv("ADMIN_USERNAME", "admin")
-    admin_pass = os.getenv("ADMIN_PASSWORD", "Admin@123")
-    admin_name = os.getenv("ADMIN_FULLNAME", "TS. Trần Anh Tuấn")
-    admin_code = os.getenv("ADMIN_USER_CODE", "VP8000")
-    admin_branch = os.getenv("ADMIN_BRANCH", "Chi nhánh Hội Sở")
-
-    return [
-        {
-            "username": admin_user,
-            "password_hash": hash_password(admin_pass),
-            "full_name": admin_name,
-            "user_code": admin_code,
-            "role": ROLE_ADMIN,
-            "branch": admin_branch,
-            "status": "ACTIVE",
-            "created_at": now_str
-        }
-    ]
+def profile_fields(username, email, full_name, allow_missing_email=False):
+    username, email, full_name = username.strip().lower(), email.strip().lower(), full_name.strip()
+    if not re.fullmatch(r'[a-z0-9_.-]{3,50}', username):
+        raise ValueError('Tên đăng nhập gồm 3–50 chữ cái không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang.')
+    if not email and allow_missing_email:
+        email = None
+    elif len(email) > 100 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+        raise ValueError('Email không hợp lệ.')
+    if not 1 <= len(full_name) <= 100:
+        raise ValueError('Tên hiển thị cần từ 1 đến 100 ký tự.')
+    return {'username': username, 'username_key': username, 'email': email,
+            'email_key': email, 'full_name': full_name}
 
 
+def unique(users, fields, exclude=None):
+    for user in users:
+        if str(user['_id']) == str(exclude):
+            continue
+        if user.get('username_key', user.get('username', '').lower()) == fields['username_key']:
+            raise ValueError('Tên đăng nhập đã được sử dụng.')
+        if fields.get('email_key') and user.get('email_key', (user.get('email') or '').lower()) == fields['email_key']:
+            raise ValueError('Email đã được sử dụng.')
 
-def _save_fallback_users(users: List[Dict[str, Any]]):
-    """Lưu danh sách users ra file JSON dự phòng"""
-    temp_path = None
+
+def public(user):
+    allowed = ('username', 'email', 'full_name', 'user_code', 'branch', 'role', 'status',
+               'avatar_url', 'created_at', 'updated_at')
+    return {**{key: user.get(key, '') for key in allowed}, 'id': str(user['_id'])}
+
+
+def find(users, user_id):
+    user = next((u for u in users if str(u['_id']) == str(user_id)), None)
+    if user is None:
+        raise ValueError('Không tìm thấy tài khoản.')
+    return user
+
+
+def actor_user(users, actor):
+    token = actor.get('session_token', '') if isinstance(actor, dict) else ''
+    if not token:
+        raise ValueError('Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.')
+    token_hash = digest(token)
+    for user in users:
+        if user.get('status') != 'ACTIVE' or user.get('role') not in ROLE_LABELS:
+            continue
+        for session in user.get('sessions', []):
+            if (hmac.compare_digest(session['hash'], token_hash) and session['expires'] > time.time()
+                    and session['version'] == user.get('session_version', 0)):
+                return user
+    raise ValueError('Phiên đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.')
+
+
+def revoke(user):
+    user['sessions'] = []
+    user['session_version'] = user.get('session_version', 0) + 1
+    user.pop('reset_token_hash', None)
+    user.pop('reset_expires', None)
+    user['updated_at'] = now_iso()
+
+
+def throttle(state, category, identifier, limit, window=900):
+    now = time.time()
+    buckets = state.setdefault('attempts', {})
+    for key in list(buckets):
+        if buckets[key]['expires'] <= now:
+            del buckets[key]
+    key = category + ':' + digest(identifier)
+    bucket = buckets.setdefault(key, {'count': 0, 'expires': now + window})
+    if bucket['count'] >= limit:
+        return False
+    bucket['count'] += 1
+    return True
+
+
+def new_user(fields, password_hash, role, user_code='', branch=''):
+    return {**fields, '_id': str(uuid4()), 'password_hash': password_hash, 'role': role,
+            'user_code': user_code.strip()[:50], 'branch': branch.strip()[:150], 'status': 'ACTIVE',
+            'avatar_url': '', 'created_at': now_iso(), 'updated_at': now_iso(),
+            'session_version': 0, 'sessions': []}
+
+
+@result_api
+def register_user(username, email, password, full_name):
+    fields = profile_fields(username, email, full_name)
+    hashed = hash_password(password)
+    def operation(users, state):
+        if not throttle(state, 'register', 'global', 30):
+            return {'success': False, 'message': 'Có quá nhiều yêu cầu đăng ký. Vui lòng thử lại sau.'}
+        unique(users, fields)
+        users.append(new_user(fields, hashed, ROLE_USER))
+        return {'success': True, 'message': 'Đăng ký thành công. Bạn có thể đăng nhập.'}
+    return get_store().run(operation)
+
+
+@result_api
+def authenticate_user(username, password):
+    identifier = username.strip().lower()
+    if not identifier or len(identifier) > 100 or not password or len(password) > 1024:
+        raise ValueError('Thông tin đăng nhập không hợp lệ.')
+    token = secrets.token_urlsafe(32)
+    def operation(users, state):
+        if not throttle(state, 'login', identifier, 10):
+            return {'success': False, 'message': 'Quá nhiều lần đăng nhập. Vui lòng thử lại sau 15 phút.'}
+        key = 'email' if '@' in identifier else 'username'
+        user = next((u for u in users if (u.get(key) or '').strip().lower() == identifier), None)
+        if (not user or user.get('status') != 'ACTIVE' or user.get('role') not in ROLE_LABELS
+                or not verify_password(password, user.get('password_hash', ''))):
+            return {'success': False, 'message': 'Thông tin đăng nhập không hợp lệ hoặc tài khoản đã bị khóa.'}
+        if user['password_hash'].startswith('pbkdf2_sha256$') and len(password.encode()) <= 72:
+            user['password_hash'] = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=12)).decode()
+        state['attempts'].pop('login:' + digest(identifier), None)
+        user['sessions'] = [s for s in user.get('sessions', []) if s['expires'] > time.time()][-9:]
+        user['sessions'].append({'hash': digest(token), 'expires': time.time() + SESSION_SECONDS,
+                                 'version': user.get('session_version', 0)})
+        return {'success': True, 'message': 'Đăng nhập thành công.',
+                'user': {**public(user), 'session_token': token}}
+    return get_store().run(operation)
+
+
+@result_api
+def validate_session(actor):
+    user = actor_user(get_store().snapshot(), actor)
+    return {'success': True, 'user': {**public(user), 'session_token': actor['session_token']}}
+
+
+@result_api
+def logout_user(actor):
+    def operation(users, state):
+        token_hash = digest(actor.get('session_token', ''))
+        for user in users:
+            user['sessions'] = [s for s in user.get('sessions', []) if s['hash'] != token_hash]
+        return {'success': True, 'message': 'Đã đăng xuất.'}
+    return get_store().run(operation)
+
+
+@result_api
+def update_profile(actor, username, email, full_name, target_id=None, branch=None, user_code=None):
+    fields = profile_fields(username, email, full_name)
+    def operation(users, state):
+        current = actor_user(users, actor)
+        target = find(users, target_id) if target_id else current
+        if target is not current:
+            require_admin(current)
+        unique(users, fields, target['_id'])
+        if branch is not None or user_code is not None:
+            require_admin(current)
+            target.update(branch=(branch or '').strip()[:150], user_code=(user_code or '').strip()[:50])
+        if target.get('email') != fields['email']:
+            target.pop('reset_token_hash', None)
+            target.pop('reset_expires', None)
+        target.update(fields, updated_at=now_iso())
+        return {'success': True, 'message': 'Đã lưu thông tin.'}
+    return get_store().run(operation)
+
+
+@result_api
+def change_password(actor, old_password, new_password):
+    hashed = hash_password(new_password)
+    def operation(users, state):
+        user = actor_user(users, actor)
+        if not throttle(state, 'change-password', str(user['_id']), 10):
+            return {'success': False, 'message': 'Quá nhiều lần thử. Vui lòng thử lại sau.'}
+        if not verify_password(old_password, user['password_hash']):
+            return {'success': False, 'message': 'Mật khẩu hiện tại không đúng.'}
+        user['password_hash'] = hashed
+        revoke(user)
+        return {'success': True, 'message': 'Đã đổi mật khẩu. Vui lòng đăng nhập lại.'}
+    return get_store().run(operation)
+
+
+@result_api
+def create_user(actor, username, email, password, full_name, role=ROLE_USER, user_code='', branch=''):
+    fields = profile_fields(username, email, full_name)
+    hashed = hash_password(password)
+    def operation(users, state):
+        require_admin(actor_user(users, actor))
+        if role not in ROLE_LABELS:
+            raise ValueError('Vai trò không hợp lệ.')
+        unique(users, fields)
+        users.append(new_user(fields, hashed, role, user_code, branch))
+        return {'success': True, 'message': 'Đã tạo tài khoản.'}
+    return get_store().run(operation)
+
+
+@result_api
+def list_users(actor, search='', page=1, size=10):
+    store = get_store()
+    require_admin(actor_user(store.snapshot(), actor))
+    page, size = max(1, int(page)), min(50, max(1, int(size)))
+    users, total = store.page(search.strip()[:100], page, size)
+    return {'success': True, 'users': [public(u) for u in users], 'total': total}
+
+
+@result_api
+def update_user_access(actor, target_id, role, status):
+    def operation(users, state):
+        require_admin(actor_user(users, actor))
+        if role not in ROLE_LABELS or status not in ('ACTIVE', 'LOCKED'):
+            raise ValueError('Vai trò hoặc trạng thái không hợp lệ.')
+        target = find(users, target_id)
+        protect_last_admin(users, target, role, status)
+        target.update(role=role, status=status)
+        revoke(target)
+        return {'success': True, 'message': 'Đã cập nhật quyền/trạng thái và thu hồi phiên.'}
+    return get_store().run(operation)
+
+
+@result_api
+def reset_user_password(actor, target_id, new_password):
+    hashed = hash_password(new_password)
+    def operation(users, state):
+        require_admin(actor_user(users, actor))
+        target = find(users, target_id)
+        target['password_hash'] = hashed
+        revoke(target)
+        return {'success': True, 'message': 'Đã đặt lại mật khẩu và thu hồi phiên.'}
+    return get_store().run(operation)
+
+
+@result_api
+def delete_user(actor, target_id):
+    def operation(users, state):
+        require_admin(actor_user(users, actor))
+        target = find(users, target_id)
+        protect_last_admin(users, target, deleting=True)
+        if target.get('avatar_url'):
+            state.setdefault('avatar_cleanup', []).append(target['avatar_url'])
+        users.remove(target)
+        return {'success': True, 'message': 'Đã xóa tài khoản và thu hồi phiên.'}
+    result = get_store().run(operation)
+    cleanup_avatars()
+    return result
+
+
+@result_api
+def set_avatar(actor, content):
+    from core.avatar_service import save_avatar, delete_avatar
+    actor_user(get_store().snapshot(), actor)
+    path = save_avatar(content)
+    def operation(users, state):
+        user = actor_user(users, actor)
+        if user.get('avatar_url'):
+            state.setdefault('avatar_cleanup', []).append(user['avatar_url'])
+        user.update(avatar_url=path, updated_at=now_iso())
+        return {'success': True, 'message': 'Đã cập nhật ảnh đại diện.'}
     try:
-        clean_users = []
-        for u in users:
-            u_copy = dict(u)
-            if "_id" in u_copy:
-                del u_copy["_id"]
-            clean_users.append(u_copy)
-        # Write completely before replacing the live file so readers never see
-        # an empty or partially written JSON document.
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=os.path.dirname(FALLBACK_USERS_FILE),
-            prefix=".users_fallback-", suffix=".tmp", delete=False,
-        ) as f:
-            temp_path = f.name
-            json.dump(clean_users, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_path, FALLBACK_USERS_FILE)
-        temp_path = None
-    except Exception as e:
-        print(f"⚠️ Không thể lưu fallback users: {e}")
-    finally:
-        if temp_path is not None:
+        result = get_store().run(operation)
+    except ValueError:
+        delete_avatar(path)
+        raise
+    except Exception:
+        # Commit outcome may be uncertain: retain for orphan reconciliation.
+        log.warning('Avatar save requires reconciliation: %s', path)
+        raise
+    cleanup_avatars()
+    return result
+
+
+@result_api
+def cleanup_avatars():
+    from core.avatar_service import delete_avatar, avatar_root
+    def operation(users, state):
+        live = {u.get('avatar_url') for u in users}
+        remaining = []
+        for path in state.get('avatar_cleanup', []):
+            if path in live:
+                continue
             try:
-                os.unlink(temp_path)
+                delete_avatar(path)
             except OSError:
-                pass
+                remaining.append(path)
+        state['avatar_cleanup'] = remaining
+        # Reconcile old orphan uploads after failed/uncertain saves. A full day
+        # grace period excludes files still being attached by an active request.
+        for path in avatar_root().glob('*.png'):
+            if path.name not in live and path.stat().st_mtime < time.time() - 86400:
+                try:
+                    delete_avatar(path.name)
+                except OSError:
+                    if path.name not in remaining:
+                        remaining.append(path.name)
+        return {'success': True, 'pending': len(remaining)}
+    return get_store().run(operation)
 
 
-def _load_fallback_users() -> List[Dict[str, Any]]:
-    """Tải danh sách users từ file JSON dự phòng"""
-    if os.path.exists(FALLBACK_USERS_FILE):
+@result_api
+def forgot_password(email):
+    from core.email_service import send_reset_email, validate_email_config
+    validate_email_config()
+    email = email.strip().lower()
+    response = {'success': True, 'message': 'Nếu email hợp lệ, bạn sẽ nhận được liên kết đặt lại mật khẩu trong ít phút.'}
+    if len(email) > 100 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+        return response
+    token = secrets.token_urlsafe(32)
+    def operation(users, state):
+        if not throttle(state, 'reset', email, 3) or not throttle(state, 'reset-global', 'global', 50):
+            return None
+        user = next((u for u in users if (u.get('email') or '').lower() == email and u.get('status') == 'ACTIVE'), None)
+        if user:
+            user.update(reset_token_hash=digest(token), reset_expires=time.time() + RESET_SECONDS)
+            return user['email']
+    destination = get_store().run(operation)
+    if destination:
         try:
-            with open(FALLBACK_USERS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+            send_reset_email(destination, token)
         except Exception:
-            pass
-    default_users = get_default_users()
-    _save_fallback_users(default_users)
-    return default_users
+            log.warning('Password reset email delivery failed')
+    return response
 
 
-def init_users_collection():
-    """
-    Khởi tạo / Đồng bộ các tài khoản mặc định vào collection 'users' trên MongoDB Atlas.
-    """
-    try:
-        db = get_database()
-        col = db["users"]
-        default_users = get_default_users()
-        existing_users = list(col.find({}, {"username": 1, "_id": 0}))
-        existing_unames = {u.get("username", "").lower() for u in existing_users}
-        
-        missing_users = [u for u in default_users if u.get("username", "").lower() not in existing_unames]
-        if missing_users:
-            col.insert_many([dict(u) for u in missing_users])
-            print(f"✅ Đã bổ sung {len(missing_users)} tài khoản mặc định vào MongoDB collection 'users'.")
-    except Exception as e:
-        print(f"⚠️ MongoDB Atlas không khả dụng ({e}), sử dụng fallback local JSON.")
-        _load_fallback_users()
-
-
-
-def get_all_users() -> List[Dict[str, Any]]:
-    """
-    Lấy danh sách tất cả tài khoản người dùng từ MongoDB (hoặc Fallback JSON).
-    """
-    try:
-        db = get_database()
-        col = db["users"]
-        cursor = col.find({}, {"_id": 0})
-        users = list(cursor)
-        if users:
-            _save_fallback_users(users)
-            return users
-    except Exception as e:
-        print(f"⚠️ Lỗi kết nối MongoDB khi lấy danh sách users: {e}")
-    
-    return _load_fallback_users()
-
-
-def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
-    """
-    Tìm tài khoản người dùng theo username.
-    """
-    uname_clean = str(username).strip().lower()
-    users = get_all_users()
-    for u in users:
-        if u.get("username", "").strip().lower() == uname_clean:
-            return u
-    return None
-
-
-def authenticate_user(username: str, password: str) -> Dict[str, Any]:
-    """
-    Xác thực thông tin đăng nhập.
-    Trả về dict dạng: {"success": True/False, "message": str, "user": dict}
-    """
-    init_users_collection()
-    uname_clean = str(username).strip().lower()
-    if not uname_clean or not password:
-        return {"success": False, "message": "Vui lòng nhập tên đăng nhập và mật khẩu."}
-    
-    user = get_user_by_username(uname_clean)
-    if not user:
-        return {"success": False, "message": "Tài khoản không tồn tại trên hệ thống."}
-    
-    if user.get("status") != "ACTIVE":
-        return {"success": False, "message": "Tài khoản của bạn đã bị khóa. Vui lòng liên hệ Admin."}
-    
-    stored_hash = user.get("password_hash", "")
-    if verify_password(password, stored_hash):
-        user_info = {k: v for k, v in user.items() if k != "password_hash"}
-        return {"success": True, "message": "Đăng nhập thành công!", "user": user_info}
-    else:
-        return {"success": False, "message": "Mật khẩu không chính xác. Vui lòng thử lại."}
-
-
-def create_user(username: str, password: str, full_name: str, user_code: str, role: str, branch: str = "Chi nhánh Hội Sở") -> Dict[str, Any]:
-    """
-    Tạo tài khoản người dùng mới và lưu vào MongoDB Atlas / Fallback JSON.
-    """
-    uname_clean = str(username).strip().lower()
-    if not uname_clean or len(uname_clean) < 3:
-        return {"success": False, "message": "Tên đăng nhập phải có ít nhất 3 ký tự."}
-    if not password or len(password) < 6:
-        return {"success": False, "message": "Mật khẩu phải từ 6 ký tự trở lên."}
-    if not full_name:
-        return {"success": False, "message": "Vui lòng nhập Họ và Tên nhân viên."}
-    if role not in ROLE_LABELS:
-        return {"success": False, "message": f"Vai trò không hợp lệ ({role})."}
-    
-    if get_user_by_username(uname_clean):
-        return {"success": False, "message": f"Tên đăng nhập '{uname_clean}' đã được sử dụng."}
-    
-    new_user = {
-        "username": uname_clean,
-        "password_hash": hash_password(password),
-        "full_name": full_name.strip(),
-        "user_code": user_code.strip() if user_code else f"VP{os.urandom(2).hex().upper()}",
-        "role": role,
-        "branch": branch.strip() if branch else "Chi nhánh Hội Sở",
-        "status": "ACTIVE",
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    }
-    
-    # 1. Lưu vào MongoDB Atlas
-    mongo_saved = False
-    try:
-        db = get_database()
-        col = db["users"]
-        col.insert_one(new_user.copy())
-        mongo_saved = True
-    except Exception as e:
-        print(f"⚠️ Không thể lưu user mới vào MongoDB: {e}")
-    
-    # 2. Đồng bộ với Local Fallback
-    users = _load_fallback_users()
-    users.append(new_user)
-    _save_fallback_users(users)
-    
-    db_msg = "MongoDB Atlas & Fallback Local" if mongo_saved else "Fallback Local File"
-    return {"success": True, "message": f"Đã tạo thành công tài khoản '{uname_clean}' [{ROLE_LABELS.get(role)}] ({db_msg})."}
-
-
-def update_user_role(username: str, new_role: str) -> Dict[str, Any]:
-    """Cập nhật vai trò (Role) của người dùng"""
-    uname_clean = str(username).strip().lower()
-    if new_role not in ROLE_LABELS:
-        return {"success": False, "message": "Vai trò không hợp lệ."}
-    
-    try:
-        db = get_database()
-        col = db["users"]
-        col.update_one({"username": uname_clean}, {"$set": {"role": new_role}})
-    except Exception as e:
-        print(f"⚠️ Lỗi MongoDB khi update role: {e}")
-        
-    users = _load_fallback_users()
-    updated = False
-    for u in users:
-        if u.get("username", "").lower() == uname_clean:
-            u["role"] = new_role
-            updated = True
-            break
-    if updated:
-        _save_fallback_users(users)
-        return {"success": True, "message": f"Đã cập nhật vai trò tài khoản '{uname_clean}' thành '{ROLE_LABELS.get(new_role)}'."}
-    return {"success": False, "message": "Không tìm thấy người dùng."}
-
-
-def toggle_user_status(username: str) -> Dict[str, Any]:
-    """Khóa / Mở khóa trạng thái người dùng (ACTIVE <-> LOCKED)"""
-    uname_clean = str(username).strip().lower()
-    user = get_user_by_username(uname_clean)
-    if not user:
-        return {"success": False, "message": "Không tìm thấy người dùng."}
-    
-    new_status = "LOCKED" if user.get("status") == "ACTIVE" else "ACTIVE"
-    
-    try:
-        db = get_database()
-        col = db["users"]
-        col.update_one({"username": uname_clean}, {"$set": {"status": new_status}})
-    except Exception as e:
-        print(f"⚠️ Lỗi MongoDB khi toggle status: {e}")
-        
-    users = _load_fallback_users()
-    for u in users:
-        if u.get("username", "").lower() == uname_clean:
-            u["status"] = new_status
-            break
-    _save_fallback_users(users)
-    
-    status_label = "MỞ KHÓA" if new_status == "ACTIVE" else "ĐÃ KHÓA"
-    return {"success": True, "message": f"Đã {status_label} tài khoản '{uname_clean}'."}
-
-
-def reset_user_password(username: str, new_password: str) -> Dict[str, Any]:
-    """Reset mật khẩu cho người dùng"""
-    uname_clean = str(username).strip().lower()
-    if not new_password or len(new_password) < 6:
-        return {"success": False, "message": "Mật khẩu mới phải có ít nhất 6 ký tự."}
-    
-    new_hash = hash_password(new_password)
-    try:
-        db = get_database()
-        col = db["users"]
-        col.update_one({"username": uname_clean}, {"$set": {"password_hash": new_hash}})
-    except Exception as e:
-        print(f"⚠️ Lỗi MongoDB khi reset password: {e}")
-        
-    users = _load_fallback_users()
-    for u in users:
-        if u.get("username", "").lower() == uname_clean:
-            u["password_hash"] = new_hash
-            break
-    _save_fallback_users(users)
-    return {"success": True, "message": f"Đã đổi mật khẩu thành công cho tài khoản '{uname_clean}'."}
+@result_api
+def reset_password(token, new_password):
+    if not token or len(token) > 200:
+        raise ValueError('Liên kết không hợp lệ hoặc đã hết hạn.')
+    hashed = hash_password(new_password)
+    def operation(users, state):
+        token_hash = digest(token)
+        user = next((u for u in users if u.get('reset_token_hash') == token_hash
+                     and u.get('reset_expires', 0) > time.time() and u.get('status') == 'ACTIVE'), None)
+        if not user:
+            raise ValueError('Liên kết không hợp lệ, đã dùng hoặc đã hết hạn.')
+        user['password_hash'] = hashed
+        revoke(user)
+        return {'success': True, 'message': 'Đã đặt lại mật khẩu. Vui lòng đăng nhập.'}
+    return get_store().run(operation)

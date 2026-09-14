@@ -74,3 +74,12 @@ htmlcov/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Account runtime artifacts
+.env.*
+!.env.example
+.runtime-deps/
+data/auth_demo/
+data/avatars/
+data/mail_outbox/
+tmp/

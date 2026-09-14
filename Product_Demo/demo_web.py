@@ -16,10 +16,14 @@ if _root_dir not in sys.path:
     sys.path.insert(0, _root_dir)
 
 from core.auth import (
-    authenticate_user, get_all_users, create_user, update_user_role,
-    toggle_user_status, reset_user_password, ROLE_TELLER, ROLE_MANAGER,
+    validate_session, ROLE_USER, ROLE_TELLER, ROLE_MANAGER,
     ROLE_ADMIN, ROLE_LABELS, ROLE_BADGE_CLASSES
 )
+from Product_Demo.views.auth_views import render_auth, sign_out
+from Product_Demo.views.settings_view import render_settings
+from Product_Demo.views.admin_users_view import render_admin_users
+from html import escape
+
 
 
 # Display labels only: role identifiers and authorization remain unchanged.
@@ -184,15 +188,6 @@ except Exception:
     get_collection_df = None
 
 # Tích hợp Module Nhận Diện Khuôn Mặt & Cross-Device Session
-face_engine_error = None
-try:
-    from face_engine import get_face_engine, get_session_manager
-    face_engine = get_face_engine()
-    session_manager = get_session_manager()
-except Exception as e:
-    face_engine = None
-    session_manager = None
-    face_engine_error = str(e)
 
 def standardize_df(df, col_type="purchase_history"):
     if df is None or df.empty:
@@ -342,72 +337,57 @@ def load_app_data():
         
     return ph, rc, catalog, is_mongo_connected
 
-purchase_history, recommendations, product_catalog, is_mongo = load_app_data()
+
 
 # ==============================================================================
 # KHỞI TẠO SESSION STATE XÁC THỰC & PHÂN QUYỀN (RBAC & LOGIN)
 # ==============================================================================
-if "authenticated_user" not in st.session_state:
-    st.session_state.authenticated_user = None
-
-# ------------------------------------------------------------------------------
-# MÀN HÌNH ĐĂNG NHẬP HỆ THỐNG (ENTERPRISE BANKING LOGIN)
-# ------------------------------------------------------------------------------
-if not isinstance(st.session_state.authenticated_user, dict):
-    # A stale or incomplete Streamlit session must not be treated as a login.
-    st.session_state.authenticated_user = None
-
-if st.session_state.authenticated_user is None:
-    with st.container(key="login_layout"):
-        col_intro, col_form = st.columns([1.2, 1], gap="large", vertical_alignment="center")
-        with col_intro:
-            render_html("""
-            <div class="login-hero">
-                <div class="top-brand-title">VPBank SmartAdvisor 360</div>
-                <div class="top-brand-sub">
-                    Hệ thống Trợ lý Tư vấn Bán chéo & Đề xuất Sản phẩm Tài chính Cá nhân hóa (Bảo mật RBAC)
-                </div>
-                <div class="hero-orbit" aria-hidden="true">
-                    <div class="orbit-inner"></div>
-                    <i class="orbit-node node-one"></i><i class="orbit-node node-two"></i>
-                    <i class="orbit-node node-three"></i><i class="orbit-node node-four"></i>
-                    <div class="orbit-center"><span></span><span></span><span></span></div>
-                </div>
-            </div>
-            """)
-        with col_form:
-            with st.form("login_form"):
-                render_html("""
-                <div class="login-header">
-                    <div class="login-title">:material/lock: Đăng Nhập Hệ Thống</div>
-                    <div class="login-sub">SmartAdvisor 360 - MongoDB Atlas User Authentication</div>
-                </div>
-                """)
-                in_username = st.text_input("Tên đăng nhập:", icon=":material/person:", placeholder="Nhập tên đăng nhập (vd: gdv_ha, manager, admin)...")
-                in_password = st.text_input("Mật khẩu:", icon=":material/key:", type="password", placeholder="Nhập mật khẩu...")
-                submit_login = st.form_submit_button("Đăng Nhập Hệ Thống", icon=":material/login:", use_container_width=True)
-                
-                if submit_login:
-                    res = authenticate_user(in_username, in_password)
-                    if res.get("success") and isinstance(res.get("user"), dict):
-                        st.session_state.authenticated_user = res["user"]
-                        st.toast(res.get("message"))
-                        time.sleep(0.3)
-                        st.rerun()
-                    else:
-                        st.error(res.get("message", "Đăng nhập không hợp lệ. Vui lòng thử lại."))
-
-
+if st.query_params.get('reset_token'):
+    render_auth()
     st.stop()
 
-# ------------------------------------------------------------------------------
-# TRÍCH XUẤT THÔNG TIN NGƯỜI DÙNG ĐÃ ĐĂNG NHẬP
-# ------------------------------------------------------------------------------
+actor = st.session_state.get('authenticated_user')
+if actor:
+    checked = validate_session(actor)
+    if checked['success']:
+        st.session_state.authenticated_user = checked['user']
+    else:
+        st.session_state.clear()
+        st.session_state['account_flash'] = checked['message']
+if not st.session_state.get('authenticated_user'):
+    render_auth()
+    st.stop()
+
 current_user = st.session_state.authenticated_user
-current_role = current_user.get("role", ROLE_TELLER)
-user_fullname = current_user.get("full_name", "Nhân viên")
-user_code = current_user.get("user_code", "VP0000")
-user_branch = current_user.get("branch", "Chi nhánh Hội Sở")
+current_role = current_user['role']
+if st.session_state.get('account_flash'):
+    st.info(st.session_state.pop('account_flash'))
+with st.sidebar:
+    account_page = st.radio('Điều hướng', ['Cài đặt cá nhân'] if current_role == ROLE_USER
+                            else ['Không gian làm việc', 'Cài đặt cá nhân'])
+    if st.button('Đăng xuất', key='account_logout'):
+        sign_out()
+if account_page == 'Cài đặt cá nhân':
+    render_settings(current_user)
+    st.stop()
+if current_role not in (ROLE_TELLER, ROLE_MANAGER, ROLE_ADMIN):
+    st.error('Tài khoản không có quyền truy cập không gian làm việc.')
+    st.stop()
+
+face_engine_error = None
+try:
+    from face_engine import get_face_engine, get_session_manager
+    face_engine = get_face_engine()
+    session_manager = get_session_manager()
+except Exception as e:
+    face_engine = None
+    session_manager = None
+    face_engine_error = str(e)
+
+purchase_history, recommendations, product_catalog, is_mongo = load_app_data()
+user_fullname = escape(current_user.get("full_name") or "Nhân viên")
+user_code = escape(current_user.get("user_code") or "")
+user_branch = escape(current_user.get("branch") or "")
 role_label = ROLE_LABELS.get(current_role, "Giao Dịch Viên")
 role_badge_class = ROLE_BADGE_CLASSES.get(current_role, "badge-mass")
 
@@ -466,8 +446,7 @@ with st.sidebar:
     """)
     
     if st.button("Đăng Xuất Hệ Thống", icon=":material/logout:", key="btn_logout_sb", use_container_width=True):
-        st.session_state.authenticated_user = None
-        st.rerun()
+        sign_out()
         
     st.markdown("---")
     st.markdown("### Tra Cứu Khách Hàng")
@@ -563,7 +542,7 @@ elif current_role == ROLE_MANAGER:
         ":material/target: Hồ Sơ Khách Hàng 360° & Đề Xuất Bán Chéo",
         ":material/inventory_2: Danh Mục Sản Phẩm & Biểu Phí Ưu Đãi"
     ])
-else:  # ROLE_ADMIN
+elif current_role == ROLE_ADMIN:
     tab1, tab2, tab3, tab4 = st.tabs([
         ":material/target: Hồ Sơ Khách Hàng 360° & Đề Xuất Bán Chéo",
         ":material/trending_up: Báo Cáo Cơ Hội Kinh Doanh Chi Nhánh",
@@ -1196,142 +1175,6 @@ with tab3:
 # ==============================================================================
 # TAB 4: QUẢN LÝ NGƯỜI DÙNG & PHÂN QUYỀN HỆ THỐNG (ADMIN ONLY)
 # ==============================================================================
-if tab4 is not None:
+if current_role == ROLE_ADMIN and tab4 is not None:
     with tab4:
-        st.markdown("### :material/shield: Quản Lý Người Dùng & Phân Quyền Hệ Thống (RBAC Admin Panel)")
-        st.caption("Quản lý danh sách tài khoản nhân viên, phân quyền vai trò và đồng bộ trực tiếp với MongoDB Atlas:")
-        
-        all_users = get_all_users()
-        
-        # 4 thẻ Thống kê tài khoản
-        col_u1, col_u2, col_u3, col_u4 = st.columns(4)
-        with col_u1:
-            render_html(f"""
-            <div class="metric-card">
-                <div class="metric-label">Tổng Số Tài Khoản</div>
-                <div class="metric-value">{len(all_users)}</div>
-                <div class="metric-note">MongoDB Atlas Connected</div>
-            </div>
-            """)
-        with col_u2:
-            gdv_cnt = len([u for u in all_users if u.get('role') == ROLE_TELLER])
-            render_html(f"""
-            <div class="metric-card">
-                <div class="metric-label">Giao Dịch Viên (GDV)</div>
-                <div class="metric-value">{gdv_cnt}</div>
-                <div class="metric-note">Thao tác trực tiếp tại quầy</div>
-            </div>
-            """)
-        with col_u3:
-            mgr_cnt = len([u for u in all_users if u.get('role') == ROLE_MANAGER])
-            render_html(f"""
-            <div class="metric-card">
-                <div class="metric-label">Giám Đốc Chi Nhánh</div>
-                <div class="metric-value">{mgr_cnt}</div>
-                <div class="metric-note">Quyền xem báo cáo tổng hợp</div>
-            </div>
-            """)
-        with col_u4:
-            adm_cnt = len([u for u in all_users if u.get('role') == ROLE_ADMIN])
-            render_html(f"""
-            <div class="metric-card">
-                <div class="metric-label">Quản Trị Viên (Admin)</div>
-                <div class="metric-value">{adm_cnt}</div>
-                <div class="metric-note">Toàn quyền hệ thống</div>
-            </div>
-            """)
-            
-        st.markdown("<br>", unsafe_allow_html=True)
-        
-        # Bảng danh sách người dùng
-        if all_users:
-            users_df = pd.DataFrame(all_users)
-            users_df["Vai Trò Bằng Tiếng Việt"] = users_df["role"].map(lambda r: ROLE_LABELS.get(r, r))
-            show_cols = ["username", "full_name", "user_code", "Vai Trò Bằng Tiếng Việt", "branch", "status", "created_at"]
-            rename_users = {
-                "username": "Tên Đăng Nhập",
-                "full_name": "Họ và Tên",
-                "user_code": "Mã NV",
-                "Vai Trò Bằng Tiếng Việt": "Vai Trò Phân Quyền",
-                "branch": "Chi Nhánh",
-                "status": "Trạng Thái",
-                "created_at": "Ngày Khởi Tạo"
-            }
-            render_banking_table(
-                "DANH SÁCH TÀI KHOẢN NHÂN VIÊN TRONG CSDL (MONGODB ATLAS)",
-                users_df[show_cols].rename(columns=rename_users),
-                badge_text=f"{len(users_df)} Tài khoản"
-            )
-            
-        st.markdown("<br>", unsafe_allow_html=True)
-        
-        # 2 Cột Thao tác Admin: Tạo mới & Quản lý vai trò/Khóa tài khoản
-        col_adm_left, col_adm_right = st.columns(2, gap="large")
-        
-        with col_adm_left:
-            st.markdown("##### :material/add: Tạo Tài Khoản Nhân Viên Mới (GDV / Manager)")
-            st.caption("Admin có quyền cấp tài khoản mới với vai trò **Giám Đốc Chi Nhánh (Manager)** hoặc **Giao Dịch Viên (GDV)**:")
-            with st.form("form_create_user"):
-                new_uname = st.text_input("Tên đăng nhập (username):", placeholder="vd: gdv_phuong, manager_hung...")
-                new_pwd = st.text_input("Mật khẩu khởi tạo:", type="password", placeholder="Mật khẩu ít nhất 6 ký tự...")
-                new_fname = st.text_input("Họ và Tên nhân viên:", placeholder="vd: Lê Thị Phương...")
-                new_code = st.text_input("Mã nhân viên (User Code):", placeholder="vd: VP8899...")
-                new_role_sel = st.selectbox("Phân vai trò (Role):", options=[ROLE_TELLER, ROLE_MANAGER, ROLE_ADMIN], format_func=lambda x: ROLE_LABELS[x], help="Chọn vai trò GDV (Giao dịch viên), Manager (Giám đốc chi nhánh) hoặc Admin")
-                new_branch = st.text_input("Chi nhánh:", value="Chi nhánh Hội Sở")
-                
-                submit_create = st.form_submit_button("Khởi Tạo & Lưu Vào MongoDB", icon=":material/save:", use_container_width=True)
-                if submit_create:
-                    res_c = create_user(new_uname, new_pwd, new_fname, new_code, new_role_sel, new_branch)
-                    if res_c.get("success"):
-                        st.success(res_c.get("message"))
-                        st.toast(f"Đã tạo tài khoản {new_uname}!")
-                        time.sleep(0.5)
-                        st.rerun()
-                    else:
-                        st.error(res_c.get("message"))
-                        
-        with col_adm_right:
-            st.markdown("##### :material/settings: Quản Lý / Đổi Quyền / Khóa Tài Khoản")
-            user_list_usernames = [u.get("username") for u in all_users if u.get("username") != current_user.get("username")]
-            if user_list_usernames:
-                sel_manage_user = st.selectbox("Chọn tài khoản cần thao tác:", user_list_usernames, key="sb_manage_user")
-                target_user = next((u for u in all_users if u.get("username") == sel_manage_user), None)
-                
-                if target_user:
-                    st.info(f":material/person: Tài khoản: **{target_user.get('full_name')}** ({target_user.get('username')}) | Vai trò hiện tại: **{ROLE_LABELS.get(target_user.get('role'))}** | Trạng thái: **{target_user.get('status')}**")
-                    
-                    col_m1, col_m2 = st.columns(2)
-                    with col_m1:
-                        status_btn_label = ":material/lock: Khóa Tài Khoản" if target_user.get("status") == "ACTIVE" else ":material/lock_open: Mở Khóa Tài Khoản"
-                        if st.button(status_btn_label, key="btn_toggle_status", use_container_width=True):
-                            res_t = toggle_user_status(sel_manage_user)
-                            if res_t.get("success"):
-                                st.success(res_t.get("message"))
-                                st.toast(res_t.get("message"))
-                                time.sleep(0.5)
-                                st.rerun()
-                                
-                    with col_m2:
-                        current_t_role = target_user.get("role")
-                        idx_role = [ROLE_TELLER, ROLE_MANAGER, ROLE_ADMIN].index(current_t_role) if current_t_role in [ROLE_TELLER, ROLE_MANAGER, ROLE_ADMIN] else 0
-                        up_role_sel = st.selectbox("Chọn vai trò mới:", options=[ROLE_TELLER, ROLE_MANAGER, ROLE_ADMIN], index=idx_role, format_func=lambda x: ROLE_LABELS[x], key="sb_up_role")
-                        if st.button("Cập Nhật Vai Trò", icon=":material/save:", key="btn_update_role", use_container_width=True):
-                            res_r = update_user_role(sel_manage_user, up_role_sel)
-                            if res_r.get("success"):
-                                st.success(res_r.get("message"))
-                                st.toast(res_r.get("message"))
-                                time.sleep(0.5)
-                                st.rerun()
-                                
-                    st.markdown("---")
-                    st.markdown("##### :material/key: Reset Mật Khẩu Cho Tài Khoản:")
-                    reset_pwd_val = st.text_input("Mật khẩu mới:", type="password", key="in_reset_pwd")
-                    if st.button("Đổi Mật Khẩu Ngay", icon=":material/key:", key="btn_do_reset_pwd"):
-                        res_p = reset_user_password(sel_manage_user, reset_pwd_val)
-                        if res_p.get("success"):
-                            st.success(res_p.get("message"))
-                            st.toast(res_p.get("message"))
-                        else:
-                            st.error(res_p.get("message"))
-            else:
-                st.info("Chưa có tài khoản nhân viên nào khác để quản lý.")
+        render_admin_users(current_user)
