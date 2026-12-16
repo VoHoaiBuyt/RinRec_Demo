@@ -2,7 +2,7 @@
 
 > **Dự án RinRec**: Nền tảng gợi ý sản phẩm tài chính và dịch vụ ngân hàng cá nhân hóa dựa trên học sâu đồ thị (**UltraGCN - Ultra Simplification Graph Convolutional Networks**) kết hợp động cơ luật chuyên gia (**Hybrid Rule-based Re-ranking**) và hệ thống kịch bản tư vấn thời gian thực cho Giao dịch viên (GDV).
 
-> **Quản lý tài khoản:** Đã bổ sung đăng ký, Settings, avatar, quên mật khẩu và Admin CRUD. Xem [hướng dẫn cấu hình, migration và kiểm thử](docs/account_management.md). Tài khoản mới có quyền USER; GDV/MANAGER/ADMIN giữ quyền nghiệp vụ. Admin chỉ được tạo bằng lệnh bootstrap rõ ràng, không tự tạo khi đăng nhập.
+> **Quản lý tài khoản:** Hỗ trợ đăng nhập/đăng ký, Settings, avatar, quên mật khẩu, nhật ký tư vấn và Admin CRUD theo chế độ **Hybrid auto** (chạy ngay với SQLite cục bộ không cần `.env`, hoặc tự động kết nối MongoDB Atlas khi cấu hình `.env`). Xem [hướng dẫn cấu hình, migration và kiểm thử](docs/account_management.md). Khi khởi tạo mới, hệ thống tự động seed 4 tài khoản mẫu (`admin`/`Admin@123`, `manager`/`Manager@123`, `gdv`/`Gdv@1234`, `user`/`User@1234`); tài khoản tự đăng ký có quyền `USER` (chỉ xem hồ sơ cá nhân và danh mục sản phẩm công khai).
 
 ---
 
@@ -134,7 +134,7 @@ RinRec_Demo/
 
 * **Ngôn ngữ & Thư viện lõi**: Python 3.10+, PyTorch, Pandas, NumPy, Scikit-learn
 * **Cơ sở dữ liệu đám mây**: MongoDB Atlas (PyMongo, Dnspython)
-* **Xác thực & Phân quyền**: MongoDB transactions, bcrypt (tương thích hash PBKDF2 cũ), phiên phía server; SQLite riêng cho demo offline.
+* **Xác thực, Phân quyền & Nhật ký tư vấn**: Chế độ Hybrid auto (`AUTH_BACKEND=auto`: tự dùng MongoDB Atlas transactions khi khả dụng, hoặc SQLite cục bộ `data/auth_demo/accounts.sqlite3` & `data/auth_demo/consultations.sqlite3`), bcrypt (tương thích hash PBKDF2 cũ), phiên phía server.
 * **Trực quan hóa**: Matplotlib, Seaborn
 * **Giao diện người dùng & Demo**: Streamlit, HTML5/CSS3 Glassmorphism UI
 * **Kiến trúc mô hình**: Graph Neural Networks (Financial-UltraGCN, LightGCN), NCF, Deep MLP, MF
@@ -155,15 +155,19 @@ streamlit run demo_web.py
 `
 Truy cập trình duyệt tại: **http://localhost:8501**
 
-### 2. Cấu Hình Tài Khoản Đăng Nhập (RBAC Login Credentials)
+### 2. Cấu Hình Tài Khoản Đăng Nhập (RBAC Login Credentials & Hybrid Mode)
 
-Hệ thống tích hợp màn hình đăng nhập phân quyền RBAC kết nối MongoDB Atlas. Admin đầu tiên được tạo bằng `python scripts/migrate_users.py --bootstrap`, dùng cấu hình trong **.env**:
+Hệ thống tích hợp màn hình đăng nhập phân quyền RBAC hỗ trợ **Hybrid Auto Mode** (`AUTH_BACKEND=auto`, `EMAIL_BACKEND=auto`):
 
-* **Quản Trị Viên (Admin)**: ADMIN_USERNAME, ADMIN_PASSWORD (Toàn quyền hệ thống, cấp tài khoản và phân quyền cho nhân viên)
+* **Chạy ngay không cần cấu hình `.env` (Local Demo):** Khi chưa cấu hình MongoDB Atlas, hệ thống tự động sử dụng SQLite cục bộ (`data/auth_demo/accounts.sqlite3` và `data/auth_demo/consultations.sqlite3`), tự động tạo 4 tài khoản mẫu một lần duy nhất (khi `AUTH_AUTO_SEED=1`):
+  * **Quản Trị Viên (`ADMIN`):** `admin` / `Admin@123` (Toàn quyền hệ thống, cấp tài khoản và phân quyền ở Tab 4)
+  * **Giám Đốc Chi Nhánh (`MANAGER`):** `manager` / `Manager@123` (Báo cáo chi nhánh, Hồ sơ 360° & Danh mục)
+  * **Giao Dịch Viên (`GDV`):** `gdv` / `Gdv@1234` (Hồ sơ 360°, eKYC, ghi nhận tác nghiệp tư vấn & Danh mục)
+  * **Người Dùng (`USER`):** `user` / `User@1234` (Chỉ xem Cài đặt cá nhân & Danh mục sản phẩm công khai)
+* **Chế độ Local Demo Outbox:** Khi chưa cấu hình SMTP (`EMAIL_BACKEND=auto` trong môi trường non-production), email đặt lại mật khẩu được ghi thành file `.eml` trong `data/mail_outbox/` và tab **Quên mật khẩu** cung cấp nút **"Mở liên kết đặt lại mật khẩu (Local Demo)"** để kiểm thử ngay trên trình duyệt.
+* **Kết nối MongoDB Atlas (Tùy chọn):** Sao chép `.env.example` thành `.env`, điền `MONGO_URI` (hoặc `MONGO_USER`, `MONGO_PASS`, `MONGO_HOST`) để đồng bộ tài khoản, dữ liệu kinh doanh, eKYC và nhật ký tư vấn lên MongoDB Atlas. Có thể tùy biến tài khoản admin khởi tạo qua `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_EMAIL`, `ADMIN_FULLNAME` hoặc dùng `python scripts/migrate_users.py --bootstrap`.
 
-Các tài khoản Giao dịch viên (GDV) hoặc Giám đốc chi nhánh (Manager) sẽ được tạo trực tiếp bởi Admin thông qua giao diện **Quản lý người dùng & Phân quyền** (Tab 4).
-
-Cấu hình `.env` chỉ dùng khi bootstrap; đổi mật khẩu tài khoản đã tồn tại bằng Settings hoặc chức năng quản trị. Với dữ liệu cũ, đọc hướng dẫn migration trước khi triển khai.
+Tài khoản Giao dịch viên (GDV) hoặc Giám đốc chi nhánh (Manager) mới có thể được Admin tạo trực tiếp qua giao diện **Quản lý người dùng & Phân quyền** (Tab 4). Đọc thêm chi tiết tại [docs/account_management.md](docs/account_management.md).
 
 ### 3. Huấn luyện lại mô hình và tái tạo file kết quả
 `ash

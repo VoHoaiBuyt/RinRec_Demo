@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import logging
+import os
 import re
 import secrets
 import time
@@ -16,6 +17,45 @@ from core.permissions import (ROLE_USER, ROLE_ADMIN, ROLE_MANAGER, ROLE_TELLER,
 log = logging.getLogger(__name__)
 SESSION_SECONDS = 8 * 3600
 RESET_SECONDS = 15 * 60
+
+DEFAULT_DEMO_ACCOUNTS = (
+    {
+        'username': 'admin',
+        'password': 'Admin@123',
+        'role': ROLE_ADMIN,
+        'email': 'admin@rinrec.local',
+        'full_name': 'Quản Trị Viên Hệ Thống',
+        'user_code': 'ADM001',
+        'branch': 'Hội Sở Chính - Hà Nội',
+    },
+    {
+        'username': 'manager',
+        'password': 'Manager@123',
+        'role': ROLE_MANAGER,
+        'email': 'manager@rinrec.local',
+        'full_name': 'Nguyễn Minh Tuấn',
+        'user_code': 'MGR001',
+        'branch': 'Chi Nhánh Hoàn Kiếm',
+    },
+    {
+        'username': 'gdv',
+        'password': 'Gdv@1234',
+        'role': ROLE_TELLER,
+        'email': 'gdv@rinrec.local',
+        'full_name': 'Trần Thu Hà',
+        'user_code': 'GDV001',
+        'branch': 'Chi Nhánh Hoàn Kiếm',
+    },
+    {
+        'username': 'user',
+        'password': 'User@1234',
+        'role': ROLE_USER,
+        'email': 'user@rinrec.local',
+        'full_name': 'Lê Hoàng Nam',
+        'user_code': 'USR001',
+        'branch': 'Khách Hàng Cá Nhân',
+    },
+)
 
 
 def now_iso():
@@ -141,6 +181,53 @@ def new_user(fields, password_hash, role, user_code='', branch=''):
             'session_version': 0, 'sessions': []}
 
 
+def _resolve_default_accounts():
+    accounts = []
+    for entry in DEFAULT_DEMO_ACCOUNTS:
+        item = dict(entry)
+        if item['role'] == ROLE_ADMIN:
+            env_username = os.getenv('ADMIN_USERNAME', '').strip()
+            env_password = os.getenv('ADMIN_PASSWORD', '')
+            env_email = os.getenv('ADMIN_EMAIL', '').strip()
+            env_fullname = os.getenv('ADMIN_FULLNAME', '').strip()
+            if env_username:
+                item['username'] = env_username
+            if env_password.strip():
+                item['password'] = env_password
+            if env_email:
+                item['email'] = env_email
+            if env_fullname:
+                item['full_name'] = env_fullname
+        accounts.append(item)
+    return accounts
+
+
+def _seed_default_accounts(users, state) -> bool:
+    if (
+        users
+        or state.get('seeded')
+        or state.get('bootstrapped')
+        or os.getenv('AUTH_AUTO_SEED', '1') == '0'
+    ):
+        return False
+    for entry in _resolve_default_accounts():
+        fields = profile_fields(entry['username'], entry['email'], entry['full_name'])
+        unique(users, fields)
+        hashed = hash_password(entry['password'])
+        users.append(new_user(fields, hashed, entry['role'], entry['user_code'], entry['branch']))
+    state['seeded'] = True
+    return True
+
+
+@result_api
+def ensure_default_accounts() -> dict:
+    """Seed the default demo accounts once when the store is empty and auto-seeding is enabled."""
+    def operation(users, state):
+        seeded = _seed_default_accounts(users, state)
+        return {'success': True, 'seeded': seeded, 'count': len(users)}
+    return get_store().run(operation)
+
+
 @result_api
 def register_user(username, email, password, full_name):
     fields = profile_fields(username, email, full_name)
@@ -161,6 +248,7 @@ def authenticate_user(username, password):
         raise ValueError('Thông tin đăng nhập không hợp lệ.')
     token = secrets.token_urlsafe(32)
     def operation(users, state):
+        _seed_default_accounts(users, state)
         if not throttle(state, 'login', identifier, 10):
             return {'success': False, 'message': 'Quá nhiều lần đăng nhập. Vui lòng thử lại sau 15 phút.'}
         key = 'email' if '@' in identifier else 'username'

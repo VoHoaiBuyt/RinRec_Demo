@@ -754,3 +754,159 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ==============================================================================
+   AUTH PORTAL, STORAGE BADGE, SETTINGS & CONSULTATION LOG STYLES
+   ============================================================================== */
+.auth-brand-banner {
+    background: linear-gradient(135deg, #043873 0%, #07478F 65%, #4F9CF9 100%);
+    border-radius: 14px;
+    padding: 1.4rem 1.8rem;
+    margin-bottom: 1.25rem;
+    color: #FFFFFF !important;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+    box-shadow: 0 10px 25px -8px rgba(4, 56, 115, 0.25);
+}
+.auth-brand-banner * {
+    color: #FFFFFF !important;
+}
+.auth-brand-title {
+    font-size: 1.35rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+}
+.auth-brand-sub {
+    font-size: 0.9rem;
+    color: #D7E9FF !important;
+    margin-top: 4px;
+}
+.auth-card-container {
+    background: #FFFFFF;
+    border: 2px solid var(--line);
+    border-radius: 14px;
+    padding: 1.25rem 1.5rem;
+    margin-bottom: 1rem;
+    box-shadow: 0 8px 24px rgba(4, 56, 115, 0.06);
+}
+.demo-creds-card {
+    background: #F1F7FE;
+    border: 1px solid var(--line);
+    border-left: 4px solid #4F9CF9;
+    border-radius: 10px;
+    padding: 0.9rem 1.1rem;
+    margin-top: 0.4rem;
+}
+.demo-creds-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 0.65rem;
+    margin-top: 0.6rem;
+}
+.demo-cred-item {
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 0.6rem 0.8rem;
+    font-size: 0.84rem;
+    color: #1E293B;
+}
+.demo-cred-item code {
+    background: #EFF6FF;
+    color: #043873;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-weight: 700;
+}
+.storage-mode-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0.28rem 0.7rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    margin-top: 0.5rem;
+}
+.storage-mode-badge.sqlite {
+    background: rgba(79, 156, 249, 0.22);
+    border: 1px solid #4F9CF9;
+    color: #E0EEFF !important;
+}
+.storage-mode-badge.mongo {
+    background: rgba(0, 177, 79, 0.22);
+    border: 1px solid #00B14F;
+    color: #D1FAE5 !important;
+}
+.storage-mode-pill-light {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0.3rem 0.75rem;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    color: #FFFFFF !important;
+}
+.sidebar-avatar-row {
+    display: flex;
+    align-items: center;
+    gap: 0.8rem;
+    margin-bottom: 0.5rem;
+}
+.sidebar-avatar-img {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 2px solid #4F9CF9;
+    flex-shrink: 0;
+}
+.settings-profile-card {
+    background: linear-gradient(135deg, #F8FAFC 0%, #F1F7FE 100%);
+    border: 2px solid var(--line);
+    border-radius: 12px;
+    padding: 1.25rem 1.4rem;
+    margin-bottom: 1.2rem;
+    display: flex;
+    align-items: center;
+    gap: 1.1rem;
+    flex-wrap: wrap;
+}
+.consultation-badge {
+    display: inline-block;
+    padding: 0.2rem 0.6rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 700;
+}
+.consultation-badge-open {
+    background: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    color: #047857 !important;
+}
+.consultation-badge-send {
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    color: #1D4ED8 !important;
+}
+.consultation-badge-note {
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    color: #B45309 !important;
+}
+.consultation-timeline-item {
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-left: 4px solid #4F9CF9;
+    border-radius: 10px;
+    padding: 0.85rem 1rem;
+    margin-bottom: 0.65rem;
+}
+

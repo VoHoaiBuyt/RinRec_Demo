@@ -4,9 +4,13 @@ Quản lý kết nối và truy xuất dữ liệu từ MongoDB Atlas (Database:
 """
 import os
 import sys
+import time
 import urllib.parse
 import pandas as pd
-from pymongo import MongoClient
+try:
+    from pymongo import MongoClient
+except ImportError:
+    MongoClient = None
 
 if sys.stdout.encoding.lower() != 'utf-8':
     try:
@@ -43,33 +47,99 @@ DEFAULT_URI = f"mongodb+srv://{MONGO_USER}:{encoded_pass}@{MONGO_HOST}/?retryWri
 MONGO_URI = os.getenv("MONGO_URI", DEFAULT_URI)
 
 _client = None
+_AVAILABILITY_TTL_SECONDS = 30.0
+_availability_cache = {}
+
+
+def is_mongo_configured() -> bool:
+    """Return True iff MONGO_URI is non-empty or all of MONGO_USER, MONGO_PASS, MONGO_HOST are non-empty."""
+    if os.getenv("MONGO_URI", "").strip():
+        return True
+    user = os.getenv("MONGO_USER", "").strip()
+    pwd = os.getenv("MONGO_PASS", "").strip()
+    host = os.getenv("MONGO_HOST", "").strip()
+    return bool(user and pwd and host)
+
+
+def _resolve_mongo_uri() -> str:
+    uri = os.getenv("MONGO_URI", "").strip()
+    if uri:
+        return uri
+    user = os.getenv("MONGO_USER", "").strip()
+    pwd = os.getenv("MONGO_PASS", "").strip()
+    host = os.getenv("MONGO_HOST", "").strip()
+    if user and pwd and host:
+        encoded = urllib.parse.quote_plus(pwd)
+        return f"mongodb+srv://{user}:{encoded}@{host}/?retryWrites=true&w=majority"
+    return ""
+
+
+def is_mongo_available(timeout_ms: int = 2000) -> bool:
+    """Return True iff MongoDB is configured and ping succeeds within timeout_ms (cached 30s). Never raises."""
+    try:
+        if MongoClient is None or not is_mongo_configured():
+            return False
+        uri = _resolve_mongo_uri()
+        if not uri:
+            return False
+        now = time.monotonic()
+        cached = _availability_cache.get(uri)
+        if cached is not None and (now - cached[0]) < _AVAILABILITY_TTL_SECONDS:
+            return cached[1]
+
+        client = None
+        available = False
+        try:
+            client = MongoClient(uri, serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms)
+            client.admin.command("ping")
+            available = True
+        except Exception:
+            available = False
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        _availability_cache[uri] = (now, available)
+        return available
+    except Exception:
+        return False
+
 
 def get_mongo_client():
     """Khởi tạo hoặc tái sử dụng MongoClient singleton"""
     global _client
     if _client is None:
-        if not os.getenv("MONGO_URI") and not (MONGO_USER and MONGO_PASS and MONGO_HOST):
+        if MongoClient is None:
+            raise ImportError("pymongo is not installed.")
+        if not is_mongo_configured():
             raise ValueError("MongoDB connection is not configured.")
-        _client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000)
+        _client = MongoClient(_resolve_mongo_uri(), serverSelectionTimeoutMS=8000)
     return _client
+
 
 def get_database():
     """Lấy database RinRec_DB từ MongoDB Atlas"""
     client = get_mongo_client()
-    return client[DB_NAME]
+    return client[os.getenv("MONGO_DB_NAME", DB_NAME) or "RinRec_DB"]
+
 
 def get_collection_df(collection_name: str, query: dict = None, projection: dict = None) -> pd.DataFrame:
     """
     Truy vấn dữ liệu từ MongoDB collection và trả về Pandas DataFrame.
     Tự động loại bỏ trường '_id' của MongoDB.
     """
+    if not is_mongo_configured():
+        return pd.DataFrame()
     try:
         db = get_database()
         if projection is None:
             projection = {"_id": 0}
         else:
+            projection = dict(projection)
             projection["_id"] = 0
-            
+
         cursor = db[collection_name].find(query or {}, projection)
         data = list(cursor)
         if not data:

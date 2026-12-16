@@ -1,7 +1,9 @@
-"""Account storage: MongoDB transactions, or explicitly selected isolated SQLite demo.
+"""Account storage: MongoDB transactions, SQLite demo, or hybrid auto-detection.
 
 All writes serialize on one state document so last-admin checks and token
-consumption remain atomic across processes. No automatic fallback on DB failure.
+consumption remain atomic across processes. Explicit 'mongo' keeps strict
+MongoDB behavior without silent fallback; 'auto' selects MongoDB when
+configured and reachable, otherwise falls back to local SQLite.
 """
 import copy
 import json
@@ -12,9 +14,17 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+DEFAULT_SQLITE_PATH = str(Path(__file__).resolve().parents[1] / 'data/auth_demo/accounts.sqlite3')
+
+
 class AccountStore:
     def __init__(self, sqlite_path=None):
         self.sqlite_path = sqlite_path
+
+    @property
+    def mode(self) -> str:
+        """Return 'sqlite' when backed by SQLite, otherwise 'mongo'."""
+        return 'sqlite' if self.sqlite_path else 'mongo'
 
     @contextmanager
     def _sqlite(self):
@@ -102,10 +112,21 @@ class AccountStore:
 
 def get_store():
     # Import loads existing .env configuration; never connects until requested.
-    from core import mongo_connector  # noqa: F401
-    backend = os.getenv('AUTH_BACKEND', 'mongo')
+    from core import mongo_connector
+    backend = os.getenv('AUTH_BACKEND', 'auto').strip().lower()
+    if backend not in ('auto', 'sqlite', 'mongo'):
+        raise ValueError('AUTH_BACKEND phải là auto, mongo hoặc sqlite.')
     if backend == 'sqlite':
-        return AccountStore(os.getenv('AUTH_SQLITE_PATH', str(Path(__file__).resolve().parents[1] / 'data/auth_demo/accounts.sqlite3')))
-    if backend != 'mongo':
-        raise ValueError('AUTH_BACKEND phải là mongo hoặc sqlite.')
+        sqlite_path = os.getenv('AUTH_SQLITE_PATH') or DEFAULT_SQLITE_PATH
+        return AccountStore(sqlite_path)
+    if backend == 'auto':
+        if mongo_connector.is_mongo_available():
+            return AccountStore()
+        sqlite_path = os.getenv('AUTH_SQLITE_PATH') or DEFAULT_SQLITE_PATH
+        return AccountStore(sqlite_path)
     return AccountStore()
+
+
+def get_storage_mode() -> str:
+    """Return 'mongo' or 'sqlite' reflecting the currently active account backend."""
+    return get_store().mode

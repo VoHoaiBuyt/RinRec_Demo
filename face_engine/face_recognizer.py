@@ -40,6 +40,7 @@ try:
     _root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     if _root_dir not in sys.path:
         sys.path.insert(0, _root_dir)
+    import core.mongo_connector as _mongo_connector
     from core.mongo_connector import (
         upsert_customer_face,
         get_customer_faces,
@@ -50,12 +51,36 @@ try:
     HAS_MONGO = True
 except Exception as e:
     logger.warning(f"Không thể nạp mongo_connector: {e}")
+    _mongo_connector = None
     HAS_MONGO = False
     upsert_customer_face = None
     get_customer_faces = None
     get_customer_face = None
     delete_customer_face = None
     update_customer_ekyc_status = None
+
+
+def _is_mongo_ready() -> bool:
+    """Return True only when MongoDB is configured and reachable."""
+    if not HAS_MONGO or _mongo_connector is None:
+        return False
+    is_configured = getattr(_mongo_connector, "is_mongo_configured", None)
+    if callable(is_configured):
+        if not is_configured():
+            return False
+    else:
+        has_env = bool(os.getenv("MONGO_URI")) or all(
+            os.getenv(key) for key in ("MONGO_USER", "MONGO_PASS", "MONGO_HOST")
+        )
+        if not has_env:
+            return False
+    is_available = getattr(_mongo_connector, "is_mongo_available", None)
+    if callable(is_available):
+        try:
+            return bool(is_available())
+        except Exception:
+            return False
+    return True
 
 # Metadata mặc định cho khách hàng trong RinRec (Fallback dự phòng)
 DEFAULT_CUSTOMER_METADATA = {
@@ -112,8 +137,10 @@ class FaceRecognizerEngine:
             logger.info("Face Engine: Using OpenCV Deep Feature Embeddings Engine.")
         else:
             logger.info("Face Engine: Using Pure PIL/NumPy Spatial Embeddings Engine (Zero-Dependency Mode).")
-        if HAS_MONGO:
+        if _is_mongo_ready():
             logger.info("Face Engine: MongoDB Atlas persistence enabled.")
+        else:
+            logger.info("Face Engine: Using local customer_faces storage.")
 
     def _extract_pure_embedding(self, img_pil: Image.Image) -> np.ndarray:
         """
@@ -222,9 +249,10 @@ class FaceRecognizerEngine:
         
         local_meta = self._load_local_metadata()
         mongo_cifs = set()
+        mongo_active = _is_mongo_ready()
 
         # 1. Nạp từ CSDL MongoDB Atlas (Collection 'customer_faces')
-        if HAS_MONGO and get_customer_faces is not None:
+        if mongo_active and get_customer_faces is not None:
             try:
                 faces_from_db = get_customer_faces()
                 if faces_from_db:
@@ -306,7 +334,7 @@ class FaceRecognizerEngine:
                     local_meta[cif_number] = {"name": cust_name, "segment": cust_seg}
                     
                     # Đồng bộ lên MongoDB nếu chưa có
-                    if HAS_MONGO and upsert_customer_face is not None and cif_number not in mongo_cifs:
+                    if mongo_active and upsert_customer_face is not None and cif_number not in mongo_cifs:
                         try:
                             buf = io.BytesIO()
                             img_pil.save(buf, format="JPEG", quality=90)
@@ -325,7 +353,8 @@ class FaceRecognizerEngine:
 
         # Lưu lại metadata.json làm backup
         self._save_local_metadata(local_meta)
-        logger.info(f"Loaded {len(self.known_face_encodings)} customer face encodings into cache (MongoDB & Local).")
+        storage_label = "MongoDB & Local" if mongo_active else "Local"
+        logger.info(f"Loaded {len(self.known_face_encodings)} customer face encodings into cache ({storage_label}).")
 
     def recognize_face(self, image_input: Union[str, bytes, Image.Image, np.ndarray], tolerance: float = 0.55) -> Dict[str, Any]:
         """
@@ -461,7 +490,7 @@ class FaceRecognizerEngine:
         
         # 3. Lưu vĩnh viễn vào MongoDB Atlas (Collection: customer_faces & dim_customer)
         mongo_saved = False
-        if HAS_MONGO and upsert_customer_face is not None:
+        if _is_mongo_ready() and upsert_customer_face is not None:
             doc = {
                 "cif_number": cif_clean,
                 "customer_name": customer_name,
@@ -509,7 +538,7 @@ class FaceRecognizerEngine:
         cif_clean = cif_number.strip().upper()
         
         # 1. Xóa khỏi MongoDB
-        if HAS_MONGO and delete_customer_face is not None:
+        if _is_mongo_ready() and delete_customer_face is not None:
             delete_customer_face(cif_clean)
             if update_customer_ekyc_status is not None:
                 update_customer_ekyc_status(cif_clean, status="NOT_ENROLLED")

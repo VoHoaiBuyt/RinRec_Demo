@@ -176,13 +176,25 @@ class CrossDeviceSessionManager:
         if self.server is not None:
             return
 
-        try:
-            self.server = HTTPServer(('0.0.0.0', self.port), CrossDeviceHTTPHandler)
-            self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-            self.server_thread.start()
-            logger.info(f"Cross-Device eKYC Server đã khởi động tại: http://{self.local_ip}:{self.port}")
-        except Exception as e:
-            logger.warning(f"Không thể khởi động cổng {self.port} (có thể cổng đang dùng): {e}")
+        candidate_ports = [self.port] + [p for p in range(8089, 8099) if p != self.port]
+        for port in candidate_ports:
+            try:
+                self.server = HTTPServer(('0.0.0.0', port), CrossDeviceHTTPHandler)
+                self.port = port
+                self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+                self.server_thread.start()
+                logger.info(f"Cross-Device eKYC Server đã khởi động tại: http://{self.local_ip}:{self.port}")
+                return
+            except OSError as e:
+                logger.debug(f"Cổng {port} đang bận ({e}), thử cổng tiếp theo...")
+                self.server = None
+            except Exception as e:
+                logger.warning(f"Không thể khởi động Cross-Device eKYC Server trên cổng {port}: {e}")
+                self.server = None
+                return
+        logger.warning(
+            f"Không thể khởi động Cross-Device eKYC Server trên các cổng {candidate_ports[0]}..{candidate_ports[-1]}."
+        )
 
     def generate_qr_base64(self, data_url: str) -> str:
         """Tạo ảnh QR Code định dạng PNG Base64 (Hỗ trợ cả qrcode library và Online/PIL Fallback)"""
@@ -197,22 +209,26 @@ class CrossDeviceSessionManager:
                 qr.add_data(data_url)
                 qr.make(fit=True)
                 img = qr.make_image(fill_color="#0A2540", back_color="#FFFFFF")
-                
+
                 buffered = io.BytesIO()
-                img.save(buffered)
+                pil_img = img.get_image() if hasattr(img, "get_image") else img
+                if isinstance(pil_img, Image.Image):
+                    pil_img.convert("RGB").save(buffered, format="PNG")
+                else:
+                    img.save(buffered)
                 return base64.b64encode(buffered.getvalue()).decode("utf-8")
             except Exception as e:
                 logger.warning(f"Lỗi tạo QR qua thư viện qrcode: {e}")
 
-        # Fallback 1: Lấy mã QR nét cao từ QR API
+        # Fallback 1: Lấy mã QR nét cao từ QR API (timeout ngắn để tránh treo khi offline)
         try:
             api_url = f"https://api.qrserver.com/v1/create-qr-code/?size=250x250&data={quote(data_url)}&color=0A2540"
             req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=2.5) as response:
+            with urllib.request.urlopen(req, timeout=0.8) as response:
                 png_bytes = response.read()
                 return base64.b64encode(png_bytes).decode("utf-8")
         except Exception as e:
-            logger.warning(f"Lỗi tải QR từ API fallback: {e}")
+            logger.debug(f"Lỗi tải QR từ API fallback (chuyển sang PIL offline): {e}")
 
         # Fallback 2: Tự tạo ảnh PNG mô phỏng QR Code bằng PIL (Hoạt động Offline 100%)
         img = Image.new("RGB", (250, 250), "#0A2540")
